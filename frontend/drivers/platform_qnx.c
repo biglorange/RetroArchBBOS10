@@ -19,6 +19,10 @@
 #include <string.h>
 #include <libgen.h>
 #include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include <boolean.h>
 
@@ -28,6 +32,194 @@
 #include "../../defaults.h"
 #include "../../dynamic.h"
 #include "../../verbosity.h"
+
+static bool qnx_path_join(char *out, size_t size,
+      const char *base, const char *name)
+{
+   int len;
+   size_t base_len;
+
+   if (!out || !size || !base || !name)
+      return false;
+
+   base_len = strlen(base);
+   if (!base_len)
+      len = snprintf(out, size, "%s", name);
+   else if (base[base_len - 1] == '/')
+      len = snprintf(out, size, "%s%s", base, name);
+   else
+      len = snprintf(out, size, "%s/%s", base, name);
+
+   return len >= 0 && (size_t)len < size;
+}
+
+static bool qnx_copy_file(const char *src, const char *dst, mode_t mode)
+{
+   int in_fd  = -1;
+   int out_fd = -1;
+   bool ok    = false;
+   bool created = false;
+   char buf[16384];
+
+   in_fd = open(src, O_RDONLY);
+   if (in_fd < 0)
+      return false;
+
+   {
+      struct stat dst_st;
+      if (lstat(dst, &dst_st) == 0 && S_ISLNK(dst_st.st_mode))
+         (void)unlink(dst);
+   }
+
+   {
+      int flags = O_WRONLY | O_CREAT | O_TRUNC;
+#ifdef O_NOFOLLOW
+      flags |= O_NOFOLLOW;
+#endif
+      out_fd = open(dst, flags, mode & 0777);
+   }
+   if (out_fd < 0)
+      goto done;
+   created = true;
+
+   for (;;)
+   {
+      ssize_t n = read(in_fd, buf, sizeof(buf));
+      char *ptr;
+      ssize_t left;
+
+      if (n == 0)
+         break;
+      if (n < 0)
+      {
+         if (errno == EINTR)
+            continue;
+         goto done;
+      }
+
+      ptr  = buf;
+      left = n;
+      while (left > 0)
+      {
+         ssize_t written = write(out_fd, ptr, (size_t)left);
+         if (written < 0)
+         {
+            if (errno == EINTR)
+               continue;
+            goto done;
+         }
+         if (written == 0)
+            goto done;
+         ptr  += written;
+         left -= written;
+      }
+   }
+
+   if (close(out_fd) != 0)
+   {
+      out_fd = -1;
+      goto done;
+   }
+   out_fd = -1;
+   (void)chmod(dst, mode & 0777);
+   ok = true;
+
+done:
+   if (out_fd >= 0)
+      close(out_fd);
+   if (in_fd >= 0)
+      close(in_fd);
+   if (!ok && created)
+      (void)unlink(dst);
+   return ok;
+}
+
+static bool qnx_copy_directory_contents(const char *src, const char *dst)
+{
+   DIR *dir;
+   struct dirent *entry;
+   bool ok = true;
+
+   dir = opendir(src);
+   if (!dir)
+      return false;
+
+   {
+      struct stat dst_st;
+      if (lstat(dst, &dst_st) == 0)
+      {
+         if (!S_ISDIR(dst_st.st_mode))
+         {
+            (void)closedir(dir);
+            return false;
+         }
+      }
+      else if (errno == ENOENT)
+      {
+         if (mkdir(dst, 0777) != 0)
+         {
+            (void)closedir(dir);
+            return false;
+         }
+      }
+      else
+      {
+         (void)closedir(dir);
+         return false;
+      }
+   }
+
+   while ((entry = readdir(dir)) != NULL)
+   {
+      char src_child[PATH_MAX];
+      char dst_child[PATH_MAX];
+      struct stat st;
+
+      if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, ".."))
+         continue;
+
+      if (!qnx_path_join(src_child, sizeof(src_child), src, entry->d_name) ||
+            !qnx_path_join(dst_child, sizeof(dst_child), dst, entry->d_name))
+      {
+         ok = false;
+         continue;
+      }
+
+      if (lstat(src_child, &st) != 0)
+      {
+         ok = false;
+         continue;
+      }
+
+      if (S_ISDIR(st.st_mode))
+      {
+         if (!qnx_copy_directory_contents(src_child, dst_child))
+            ok = false;
+      }
+      else if (S_ISREG(st.st_mode))
+      {
+         if (!qnx_copy_file(src_child, dst_child, st.st_mode))
+            ok = false;
+      }
+      else if (S_ISLNK(st.st_mode))
+      {
+         char target[PATH_MAX];
+         ssize_t len = readlink(src_child, target, sizeof(target) - 1);
+         if (len < 0 || (size_t)len >= sizeof(target) - 1)
+         {
+            ok = false;
+            continue;
+         }
+         target[len] = '\0';
+         (void)unlink(dst_child);
+         if (symlink(target, dst_child) != 0)
+            ok = false;
+      }
+   }
+
+   (void)closedir(dir);
+   return ok;
+}
 
 static void frontend_qnx_init(void *data)
 {
@@ -58,25 +250,24 @@ static void frontend_qnx_get_environment_settings(int *argc, char *argv[],
     char tmp_path[PATH_MAX] = {0};
 
     char workdir[PATH_MAX] = {0};
-    getcwd(workdir, sizeof(workdir));
 
-    if(!string_is_empty(workdir))
+    if(getcwd(workdir, sizeof(workdir)) && !string_is_empty(workdir) &&
+          qnx_path_join(assets_path, sizeof(assets_path),
+             workdir, "app/native/assets") &&
+          qnx_path_join(data_path, sizeof(data_path),
+             workdir, "data") &&
+          qnx_path_join(user_path, sizeof(user_path),
+             workdir, "shared/misc/retroarch") &&
+          qnx_path_join(tmp_path, sizeof(tmp_path),
+             workdir, "tmp"))
     {
-       snprintf(assets_path, sizeof(data_path),
-             "%s/app/native/assets", workdir);
-       snprintf(data_path, sizeof(data_path),
-             "%s/data", workdir);
-       snprintf(user_path, sizeof(user_path),
-             "%s/shared/misc/retroarch", workdir);
-       snprintf(tmp_path, sizeof(user_path),
-             "%s/tmp", workdir);
     }
     else
     {
-       snprintf(assets_path, sizeof(data_path), "app/native/assets");
+       snprintf(assets_path, sizeof(assets_path), "app/native/assets");
        snprintf(data_path, sizeof(data_path), "data");
        snprintf(user_path, sizeof(user_path), "shared/misc/retroarch");
-       snprintf(tmp_path, sizeof(user_path), "tmp");
+       snprintf(tmp_path, sizeof(tmp_path), "tmp");
     }
 
    // app data
@@ -138,19 +329,19 @@ static void frontend_qnx_get_environment_settings(int *argc, char *argv[],
 
    // bundle copy
    char data_assets_path[PATH_MAX] = {0};
-   sprintf(data_assets_path, "%s/%s", data_path, "assets");
-   if(!path_file_exists(data_assets_path))
+   if (!qnx_path_join(data_assets_path, sizeof(data_assets_path),
+            data_path, "assets"))
+   {
+      RARCH_LOG("Asset copy skipped: data assets path is too long.\n");
+   }
+   else if(!path_file_exists(data_assets_path))
    {
        RARCH_LOG( "Copying application assets to data directory...\n" );
 
-       char copy_command[PATH_MAX] = {0};
-       sprintf(copy_command, "cp -r %s/. %s", assets_path, data_path);
-
-       if(system(copy_command) == -1) {
-         RARCH_LOG( "Asset copy failed: Shell could not be run.\n" );
-       } else {
-           RARCH_LOG( "Asset copy successful.\n");
-       }
+       if(!qnx_copy_directory_contents(assets_path, data_path))
+          RARCH_ERR( "Asset copy failed.\n" );
+       else
+          RARCH_LOG( "Asset copy successful.\n");
    }
 
    // create user data dirs

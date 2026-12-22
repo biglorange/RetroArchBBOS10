@@ -181,20 +181,20 @@ static void qnx_process_gamepad_event(
 
 static void qnx_process_joystick_event(qnx_input_t *qnx, screen_event_t screen_event, int type)
 {
-    int displacement[2];
+    int displacement[2] = {0};
     screen_get_event_property_iv(screen_event, SCREEN_PROPERTY_DISPLACEMENT, displacement);
 
-    if(displacement != 0)
+    if(displacement[0] != 0)
     {
         qnx->trackpad_acc[0] += displacement[0];
         if(abs(qnx->trackpad_acc[0]) > TRACKPAD_THRESHOLD)
         {
-            if(qnx->trackpad_acc < 0)
+            if(qnx->trackpad_acc[0] < 0)
             {
                 input_keyboard_event(true, RETROK_LEFT, 0, 0, RETRO_DEVICE_KEYBOARD);
                 input_keyboard_event(false, RETROK_LEFT, 0, 0, RETRO_DEVICE_KEYBOARD);
             }
-            else if(qnx->trackpad_acc > 0)
+            else if(qnx->trackpad_acc[0] > 0)
             {
                 input_keyboard_event(true, RETROK_RIGHT, 0, 0, RETRO_DEVICE_KEYBOARD);
                 input_keyboard_event(false, RETROK_RIGHT, 0, 0, RETRO_DEVICE_KEYBOARD);
@@ -202,16 +202,19 @@ static void qnx_process_joystick_event(qnx_input_t *qnx, screen_event_t screen_e
 
             qnx->trackpad_acc[0] = 0;
         }
+    }
 
+    if(displacement[1] != 0)
+    {
         qnx->trackpad_acc[1] += displacement[1];
         if(abs(qnx->trackpad_acc[1]) > TRACKPAD_THRESHOLD)
         {
-            if(qnx->trackpad_acc < 0)
+            if(qnx->trackpad_acc[1] < 0)
             {
                 input_keyboard_event(true, RETROK_UP, 0, 0, RETRO_DEVICE_KEYBOARD);
                 input_keyboard_event(false, RETROK_UP, 0, 0, RETRO_DEVICE_KEYBOARD);
             }
-            else if(qnx->trackpad_acc > 0)
+            else if(qnx->trackpad_acc[1] > 0)
             {
                 input_keyboard_event(true, RETROK_DOWN, 0, 0, RETRO_DEVICE_KEYBOARD);
                 input_keyboard_event(false, RETROK_DOWN, 0, 0, RETRO_DEVICE_KEYBOARD);
@@ -411,6 +414,9 @@ static void qnx_process_touch_event(
             {
                struct video_viewport vp = {0};
 
+               if (qnx->pointer_count >= MAX_TOUCH)
+                  break;
+
                qnx->pointer[i].contact_id = contact_id;
 
                video_driver_translate_coord_viewport_wrap(
@@ -439,18 +445,26 @@ static void qnx_process_touch_event(
          {
             if(qnx->pointer[i].contact_id == contact_id)
             {
+               int map = qnx->pointer[i].map;
+
                /* Invalidate the finger. */
                qnx->pointer[i].contact_id = -1;
+               qnx->pointer[i].map = -1;
+
+               if (map < 0 || (unsigned)map >= qnx->pointer_count ||
+                     qnx->touch_map[map] != (int)i)
+                  break;
 
                /* Remove pointer from map and shift
                 * remaining valid ones to the front. */
-               qnx->touch_map[qnx->pointer[i].map] = -1;
-               for(j = qnx->pointer[i].map; j < qnx->pointer_count; ++j)
+               for(j = (unsigned)map; j + 1 < qnx->pointer_count; ++j)
                {
-                  qnx->touch_map[j] = qnx->touch_map[j+1];
-                  qnx->pointer[qnx->touch_map[j+1]].map = j;
-                  qnx->touch_map[j+1] = -1;
+                  int next = qnx->touch_map[j + 1];
+                  qnx->touch_map[j] = next;
+                  if (next >= 0 && next < MAX_TOUCH)
+                     qnx->pointer[next].map = (int)j;
                }
+               qnx->touch_map[qnx->pointer_count - 1] = -1;
                qnx->pointer_count--;
                break;
             }
@@ -663,6 +677,7 @@ static void *qnx_input_init(void)
    for (i = 0; i < MAX_TOUCH; ++i)
    {
       qnx->pointer[i].contact_id = -1;
+      qnx->pointer[i].map = -1;
       qnx->touch_map[i] = -1;
    }
 

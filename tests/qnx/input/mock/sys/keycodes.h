@@ -1,0 +1,9 @@
+#ifndef MOCK_KEYCODES_H
+#define MOCK_KEYCODES_H
+#define KEYCODE_NONE 0
+#define KEYCODE_RETURN 1
+#define KEYCODE_ESCAPE 2
+#define KEY_DOWN 1
+#define KEY_REPEAT 2
+#define KEY_SCAN_VALID 4
+#endif

@@ -45,6 +45,8 @@ typedef struct alsa
 
 typedef long snd_pcm_sframes_t;
 
+static void alsa_qsa_free(void *data);
+
 static void *alsa_qsa_init(const char *device,
       unsigned rate, unsigned latency, unsigned *new_rate)
 {
@@ -156,10 +158,14 @@ static void *alsa_qsa_init(const char *device,
    RARCH_LOG("[ALSA QSA]: Can pause: %s.\n",
          alsa->can_pause ? "yes" : "no");
 
+   if (new_rate)
+      *new_rate = DEFAULT_RATE;
+
    return alsa;
 
 error:
-   return (void*)-1;
+   alsa_qsa_free(alsa);
+   return NULL;
 }
 
 static int check_pcm_status(void *data, int channel_type)

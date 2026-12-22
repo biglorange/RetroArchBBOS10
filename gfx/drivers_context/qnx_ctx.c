@@ -58,15 +58,46 @@ typedef struct
 #endif
    screen_display_t screen_disp;
    bool resize;
+   bool owns_screen_ctx;
+   bool owns_screen_win;
+   bool screen_events;
+   bool navigator_events;
 } qnx_ctx_data_t;
 
 static void gfx_ctx_qnx_destroy(void *data)
 {
    qnx_ctx_data_t *qnx = (qnx_ctx_data_t*)data;
 
+   if (!qnx)
+      return;
+
 #ifdef HAVE_EGL
    egl_destroy(&qnx->egl);
 #endif
+
+   if (qnx->owns_screen_win && screen_win)
+   {
+      screen_destroy_window(screen_win);
+      screen_win = NULL;
+   }
+
+   if (qnx->screen_events)
+   {
+      screen_stop_events(screen_ctx);
+      qnx->screen_events = false;
+   }
+
+   if (qnx->navigator_events)
+   {
+      navigator_stop_events(0);
+      qnx->navigator_events = false;
+   }
+
+   if (qnx->owns_screen_ctx && screen_ctx)
+   {
+      screen_destroy_context(screen_ctx);
+      screen_ctx = NULL;
+   }
 
    free(data);
 }
@@ -100,7 +131,7 @@ static void *gfx_ctx_qnx_init(void *video_driver)
    qnx_ctx_data_t *qnx = (qnx_ctx_data_t*)calloc(1, sizeof(*qnx));
 
    if (!qnx)
-       goto screen_error;
+      return NULL;
 
    /* Create a screen context that will be used to
     * create an EGL surface to receive libscreen events */
@@ -108,24 +139,32 @@ static void *gfx_ctx_qnx_init(void *video_driver)
    RARCH_LOG("Initializing screen context...\n");
    if (!screen_ctx)
    {
-      screen_create_context(&screen_ctx, 0);
+      if (screen_create_context(&screen_ctx, 0) != 0 || !screen_ctx)
+      {
+         RARCH_ERR("screen_create_context failed.\n");
+         screen_ctx = NULL;
+         goto error;
+      }
+      qnx->owns_screen_ctx = true;
 
       if (screen_request_events(screen_ctx) != BPS_SUCCESS)
       {
          RARCH_ERR("screen_request_events failed.\n");
-         goto screen_error;
+         goto error;
       }
+      qnx->screen_events = true;
 
       if (navigator_request_events(0) != BPS_SUCCESS)
       {
          RARCH_ERR("navigator_request_events failed.\n");
-         goto screen_error;
+         goto error;
       }
+      qnx->navigator_events = true;
 
       if (navigator_rotation_lock(false) != BPS_SUCCESS)
       {
          RARCH_ERR("navigator_location_lock failed.\n");
-         goto screen_error;
+         goto error;
       }
    }
 
@@ -150,8 +189,10 @@ static void *gfx_ctx_qnx_init(void *video_driver)
       if (screen_create_window(&screen_win, screen_ctx))
       {
              RARCH_ERR("screen_create_window failed:.\n");
+             screen_win = NULL;
 	     goto error;
       }
+      qnx->owns_screen_win = true;
    }
 
    int format = SCREEN_FORMAT_RGBX8888;
@@ -265,10 +306,8 @@ static void *gfx_ctx_qnx_init(void *video_driver)
    return qnx;
 
 error:
-   RARCH_ERR("EGL error: %d.\n", eglGetError());
-   gfx_ctx_qnx_destroy(video_driver);
-screen_error:
-   screen_stop_events(screen_ctx);
+   RARCH_ERR("QNX context initialization failed.\n");
+   gfx_ctx_qnx_destroy(qnx);
    return NULL;
 }
 

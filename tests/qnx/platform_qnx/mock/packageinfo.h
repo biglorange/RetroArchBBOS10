@@ -1,0 +1,3 @@
+#ifndef MOCK_PACKAGEINFO_H
+#define MOCK_PACKAGEINFO_H
+#endif

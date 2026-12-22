@@ -1,0 +1,3 @@
+#ifndef MOCK_QNX_PLATFORM_H
+#define MOCK_QNX_PLATFORM_H
+#endif
