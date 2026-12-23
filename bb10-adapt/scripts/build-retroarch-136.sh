@@ -426,6 +426,11 @@ build_one() {
 	} > "$_out/BUILD-INFO.txt"
 
 	echo "== ok: $_out/RetroArch ($(wc -c <"$_out/RetroArch") bytes)"
+	if [ "$_variant" = "release-lfs64" ]; then
+		mkdir -p "$PROJECT_ROOT/out/cores"
+		cp -f "$_out/RetroArch" "$PROJECT_ROOT/out/cores/RetroArch"
+		cp -f "$_out/BUILD-INFO.txt" "$PROJECT_ROOT/out/cores/RetroArch.BUILD-INFO.txt"
+	fi
 }
 
 case "$VARIANT" in
