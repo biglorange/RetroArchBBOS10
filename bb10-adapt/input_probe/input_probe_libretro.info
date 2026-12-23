@@ -1,0 +1,8 @@
+display_name = "Input Probe (diagnostic)"
+supported_extensions = "probe"
+corename = "input_probe"
+manufacturer = "diagnostic"
+systemname = "Input Probe"
+license = "MIT"
+permissions = ""
+supports_no_game = "true"

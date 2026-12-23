@@ -1,0 +1,15 @@
+CC = qcc
+LIBRETRO_DIR ?= ../vmrp-miyooflip/frontends/libretro
+QNX_FLAGS := -Vgcc_ntoarmv7le -D_QNX_SOURCE
+CFLAGS := $(QNX_FLAGS) -std=gnu99 -O2 -fPIC -Wall -Wextra \
+          -I$(LIBRETRO_DIR)
+TARGET := input_probe_libretro_qnx.so
+
+.PHONY: all clean
+all: $(TARGET)
+
+$(TARGET): input_probe.c
+	$(CC) $(CFLAGS) -shared -o $@ input_probe.c
+
+clean:
+	rm -f $(TARGET)
