@@ -33,6 +33,10 @@
 #include "../../dynamic.h"
 #include "../../verbosity.h"
 
+/* Releases application-lifetime Screen/Navigator resources after all driver
+ * EGL resources have been torn down (implemented in qnx_ctx.c). */
+void gfx_ctx_qnx_platform_shutdown(void);
+
 static bool qnx_path_join(char *out, size_t size,
       const char *base, const char *name)
 {
@@ -231,6 +235,7 @@ static void frontend_qnx_init(void *data)
 static void frontend_qnx_shutdown(bool unused)
 {
    (void)unused;
+   gfx_ctx_qnx_platform_shutdown();
    bps_shutdown();
 }
 
