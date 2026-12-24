@@ -2,19 +2,23 @@
 # Build the RetroArch 1.3.6.3-ES2 BB10 frontend (single-TU griffin build)
 # from the CURRENT checkout / --src tree.
 #
+# LFS64 is enabled by default for BB10/QNX Release builds.
 # Variants:
-#   off32         - shipped flags (QNX __OFF_BITS__=32, readdir)
-#   off64         - legacy alias: off32 flags + _FILE_OFFSET_BITS=64
-#   release-lfs64 - production target: same flags as off64 (default SRC = this repo)
-#   both          - off32 + off64
+#   release       - default production target: LFS64 ON (-D_FILE_OFFSET_BITS=64)
+#   release-lfs64 - compatibility alias for release (identical flags/output)
+#   off64         - legacy LFS64-on alias (same flags; legacy output path)
+#   off32         - diagnostic only: LFS64 OFF (not release/BAR eligible)
+#   --no-lfs64    - alias for off32 diagnostic
+#   both          - off32 diagnostic + release
 #
 # All Git state is recorded in BUILD-INFO for audit only. Branch, commit,
 # tags, dirty working tree and untracked files never block a build.
 # Historical baseline commits/trees and source-diff whitelists are not gates.
 #
 # Usage:
-#   scripts/build-retroarch-136.sh <off32|off64|release-lfs64|both>
+#   scripts/build-retroarch-136.sh [release|release-lfs64|off64|off32|--no-lfs64|both]
 #                                  [--src DIR] [--check]
+#   (no variant argument defaults to release)
 set -e
 
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -28,17 +32,18 @@ VARIANT=""
 CHECK_ONLY=0
 
 usage() {
-    echo "usage: $0 <off32|off64|release-lfs64|both> [--src DIR] [--check]" >&2
+    echo "usage: $0 [release|release-lfs64|off64|off32|--no-lfs64|both] [--src DIR] [--check]" >&2
 }
 
 if [ $# -eq 0 ]; then
-    usage
-    exit 2
+    VARIANT=release
+else
+    case "$1" in
+        release|release-lfs64|off64|off32|--no-lfs64|both) VARIANT="$1"; shift ;;
+        --src|--check) VARIANT=release ;;
+        *) usage; exit 2 ;;
+    esac
 fi
-case "$1" in
-    off32|off64|release-lfs64|both) VARIANT="$1"; shift ;;
-    *) usage; exit 2 ;;
-esac
 while [ $# -gt 0 ]; do
     case "$1" in
         --src)
@@ -52,13 +57,15 @@ while [ $# -gt 0 ]; do
 done
 
 if [ -z "$SRC" ]; then
-    if [ "$VARIANT" = "release-lfs64" ]; then
-        SRC="$ROOT"
-    elif [ -d "$LEGACY_SRC" ]; then
-        SRC="$LEGACY_SRC"
-    else
-        SRC="$ROOT"
-    fi
+    case "$VARIANT" in
+        release|release-lfs64) SRC="$ROOT" ;;
+        *)
+            if [ -d "$LEGACY_SRC" ]; then
+                SRC="$LEGACY_SRC"
+            else
+                SRC="$ROOT"
+            fi ;;
+    esac
 fi
 
 if [ ! -f "$SRC/griffin/griffin.c" ]; then
@@ -77,7 +84,14 @@ if ! command -v qcc >/dev/null 2>&1; then
 fi
 
 if [ "$CHECK_ONLY" = "1" ]; then
-    echo "== check only: source=$SRC qcc=$(command -v qcc)"
+    case "$VARIANT" in
+        release|release-lfs64) _cfg=release _lfs=yes ;;
+        off64) _cfg=off64 _lfs=yes ;;
+        off32|--no-lfs64) _cfg=off32 _lfs=no ;;
+        both) _cfg=both _lfs=yes ;;
+        *) _cfg="$VARIANT" _lfs=unknown ;;
+    esac
+    echo "== check only: requested=$VARIANT config=$_cfg lfs64_enabled=$_lfs source=$SRC qcc=$(command -v qcc)"
     exit 0
 fi
 
@@ -130,19 +144,39 @@ git_info() {
 build_one() {
     _variant=$1
     _extra=""
+    _lfs64="no"
+    _lfs64_config="diagnostic-off"
+    _release_eligible="no"
+    _install_cores=0
+    _build_type="Release"
     case "$_variant" in
-        off32) _base_out="$PROJECT_ROOT/out/tmp/retroarch-136-off32" ;;
+        release)
+            _base_out="$PROJECT_ROOT/out/tmp/retroarch-release"
+            _extra="-D_FILE_OFFSET_BITS=64"
+            _lfs64="yes"
+            _lfs64_config="default-on"
+            _release_eligible="yes"
+            _install_cores=1 ;;
         off64)
             _base_out="$PROJECT_ROOT/out/tmp/retroarch-136-off64"
-            _extra="-D_FILE_OFFSET_BITS=64" ;;
-        release-lfs64)
-            _base_out="$PROJECT_ROOT/out/tmp/retroarch-release-lfs64"
-            _extra="-D_FILE_OFFSET_BITS=64" ;;
+            _extra="-D_FILE_OFFSET_BITS=64"
+            _lfs64="yes"
+            _lfs64_config="legacy-lfs64-alias"
+            _release_eligible="yes" ;;
+        off32)
+            _base_out="$PROJECT_ROOT/out/tmp/retroarch-136-off32"
+            _extra=""
+            _lfs64="no"
+            _lfs64_config="diagnostic-off"
+            _release_eligible="no" ;;
         *) echo "!! unknown variant: $_variant" >&2; return 1 ;;
     esac
+    if [ "$REQUESTED_VARIANT" = "both" ]; then
+        _install_cores=0
+    fi
 
     case "$_base_out" in
-        "$PROJECT_ROOT/out/tmp/retroarch-136-off32"|"$PROJECT_ROOT/out/tmp/retroarch-136-off64"|"$PROJECT_ROOT/out/tmp/retroarch-release-lfs64") ;;
+        "$PROJECT_ROOT/out/tmp/retroarch-release"|"$PROJECT_ROOT/out/tmp/retroarch-136-off32"|"$PROJECT_ROOT/out/tmp/retroarch-136-off64") ;;
         *) echo "!! refusing unexpected output path: $_base_out" >&2; return 1 ;;
     esac
     if [ -e "$_base_out" ]; then
@@ -157,8 +191,25 @@ build_one() {
     mkdir -p "$(dirname "$_out")" || return 1
     mkdir "$_out" || return 1
     _log="$_out/build.log"
+    _lfs64_abi_check="not_applicable"
 
     echo "== building $_variant -> $_out"
+    if [ "$_lfs64" = "yes" ]; then
+        cat > "$_out/lfs64_abi_check.c" <<'EOF'
+#include <sys/platform.h>
+#include <sys/types.h>
+typedef char bb10_lfs64_off_bits_must_be_64[(__OFF_BITS__ == 64) ? 1 : -1];
+typedef char bb10_lfs64_off_t_must_be_8[(sizeof(off_t) == 8) ? 1 : -1];
+EOF
+        if ! $CC $TARGET -std=gnu99 $_extra -c "$_out/lfs64_abi_check.c" \
+            -o "$_out/lfs64_abi_check.o" >>"$_log" 2>&1; then
+            echo "LFS64 ABI check FAILED ($_variant); last errors:"
+            grep -nE 'error|Error 1' "$_log" | head -20
+            tail -n 15 "$_log"
+            return 1
+        fi
+        _lfs64_abi_check="PASS (__OFF_BITS__=64, sizeof(off_t)=8)"
+    fi
     if ! $CC $TARGET $WARN $INCLUDES $DEFINES $CODEGEN $_extra \
         -c "$SRC/griffin/griffin.c" -o "$_out/griffin.o" >"$_log" 2>&1; then
         echo "compile FAILED ($_variant); last errors:"
@@ -205,9 +256,16 @@ build_one() {
     fi
 
     {
+        echo "requested_variant=$REQUESTED_VARIANT"
         echo "variant=$_variant"
+        echo "build_type=$_build_type"
+        echo "lfs64_default=yes"
+        echo "lfs64_enabled=$_lfs64"
+        echo "lfs64_config=$_lfs64_config"
+        echo "lfs64_abi_check=$_lfs64_abi_check"
+        echo "release_eligible=$_release_eligible"
         echo "bb10_version=${BB10_VERSION:-unknown}"
-        if [ "$_variant" = "release-lfs64" ]; then
+        if [ "$_lfs64" = "yes" ]; then
             echo "version_label=1.3.6.3-LFS64"
             echo "build_status=LOCAL-BUILD-PASS"
         fi
@@ -226,17 +284,18 @@ build_one() {
     } > "$_out/BUILD-INFO.txt"
 
     echo "== ok: $_out/RetroArch ($(wc -c <"$_out/RetroArch") bytes)"
-    if [ "$_variant" = "release-lfs64" ]; then
+    if [ "$_install_cores" = "1" ]; then
         mkdir -p "$PROJECT_ROOT/out/cores"
         cp -f "$_out/RetroArch" "$PROJECT_ROOT/out/cores/RetroArch"
         cp -f "$_out/BUILD-INFO.txt" "$PROJECT_ROOT/out/cores/RetroArch.BUILD-INFO.txt"
     fi
 }
 
+REQUESTED_VARIANT="$VARIANT"
 case "$VARIANT" in
-    off32)         build_one off32 ;;
-    off64)         build_one off64 ;;
-    release-lfs64) build_one release-lfs64 ;;
-    both)          build_one off32 && build_one off64 ;;
+    release|release-lfs64) build_one release ;;
+    off64)                 build_one off64 ;;
+    off32|--no-lfs64)      build_one off32 ;;
+    both)                  build_one off32 && build_one release ;;
     *) usage; exit 2 ;;
 esac
