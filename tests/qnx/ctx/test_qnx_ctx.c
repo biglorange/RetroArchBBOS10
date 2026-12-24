@@ -1,3 +1,6 @@
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
 #include <boolean.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -13,7 +16,10 @@
 static int g_fail_step;
 static int g_ctx_creates, g_ctx_destroys, g_win_creates, g_win_destroys;
 static int g_winbuf_creates, g_ev_req, g_ev_stop, g_nav_req, g_nav_stop, g_nav_lock;
+static int g_winprop_sets;
+static bool g_win_buffers_created;
 static int g_egl_init, g_egl_ctx, g_egl_surf, g_egl_destroy;
+static int g_egl_destroy_calls;
 static screen_context_t g_ctx_ret;
 static screen_window_t g_win_ret;
 static screen_display_t g_disp_ret;
@@ -27,15 +33,24 @@ void frontend_driver_destroy_signal_handler_state(void);
 #include "gfx/drivers_context/qnx_ctx.c"
 #undef main
 
-static void reset_counts(void)
+static void reset_counters(void)
 {
    g_fail_step = 0;
    g_ctx_creates = g_ctx_destroys = g_win_creates = g_win_destroys = 0;
    g_winbuf_creates = g_ev_req = g_ev_stop = g_nav_req = g_nav_stop = g_nav_lock = 0;
+   g_winprop_sets = 0;
+   g_win_buffers_created = false;
    g_egl_init = g_egl_ctx = g_egl_surf = g_egl_destroy = 0;
+   g_egl_destroy_calls = 0;
+}
+static void reset_counts(void)
+{
+   reset_counters();
    g_ctx_ret = malloc(16); g_win_ret = malloc(16); g_disp_ret = malloc(16);
    memset(g_ctx_ret, 0, 16); memset(g_win_ret, 0, 16); memset(g_disp_ret, 0, 16);
    screen_ctx = NULL; screen_win = NULL;
+   screen_ctx_owned = screen_win_owned = false;
+   screen_events_requested = navigator_events_requested = false;
 }
 static void free_handles(void)
 {
@@ -46,13 +61,13 @@ static void free_handles(void)
 int screen_create_context(screen_context_t *ctx, int flags) { (void)flags; g_ctx_creates++; if (g_fail_step==1) { *ctx=NULL; return -1; } *ctx = g_ctx_ret; return 0; }
 int screen_destroy_context(screen_context_t ctx) { assert(ctx == g_ctx_ret); g_ctx_destroys++; return 0; }
 int screen_create_window(screen_window_t *win, screen_context_t ctx) { assert(ctx == g_ctx_ret); g_win_creates++; if (g_fail_step==5) { *win=NULL; return -1; } *win = g_win_ret; return 0; }
-int screen_destroy_window(screen_window_t win) { assert(win == g_win_ret); g_win_destroys++; return 0; }
-int screen_set_window_property_iv(screen_window_t win, int p, const int *v) { (void)p;(void)v; assert(win==g_win_ret); return 0; }
+int screen_destroy_window(screen_window_t win) { assert(win == g_win_ret); g_win_destroys++; g_win_buffers_created = false; return 0; }
+int screen_set_window_property_iv(screen_window_t win, int p, const int *v) { (void)p;(void)v; assert(win==g_win_ret); g_winprop_sets++; if (g_win_buffers_created) return -1; return g_fail_step==10 ? -1 : 0; }
 int screen_get_window_property_iv(screen_window_t win, int p, int *v) { (void)p;(void)win; if (v) { v[0]=1280; v[1]=720; } return 0; }
 int screen_get_window_property_pv(screen_window_t win, int p, void **v) { (void)p;(void)win; *v = g_disp_ret; return 0; }
 int screen_get_display_property_iv(screen_display_t d, int p, int *v) { (void)p;(void)d; if (v) { v[0]=1280; v[1]=720; } return 0; }
 int screen_get_display_property_pv(screen_display_t d, int p, void **v) { (void)p;(void)d; *v = NULL; return 0; }
-int screen_create_window_buffers(screen_window_t win, int count) { (void)count; assert(win==g_win_ret); g_winbuf_creates++; return 0; }
+int screen_create_window_buffers(screen_window_t win, int count) { (void)count; assert(win==g_win_ret); g_winbuf_creates++; if (g_win_buffers_created) return -1; if (g_fail_step==9) return -1; g_win_buffers_created = true; return 0; }
 int screen_get_event_property_iv(screen_event_t e, int p, int *v) { (void)e;(void)p; *v=0; return 0; }
 int screen_get_event_property_pv(screen_event_t e, int p, void **v) { (void)e;(void)p; *v=NULL; return 0; }
 int screen_get_context_property_iv(screen_context_t c, int p, int *v) { (void)c;(void)p; *v=0; return 0; }
@@ -85,7 +100,6 @@ EGLBoolean eglGetConfigAttrib(EGLDisplay d, EGLConfig c, EGLint p, EGLint *v) { 
 void *eglGetProcAddress(const char *s) { (void)s; return NULL; }
 
 /* egl_common.h declares these; test versions count destroys and invoke hooks. */
-static int g_egl_destroy_calls;
 void egl_destroy(egl_ctx_data_t *egl) { (void)egl; g_egl_destroy_calls++; g_egl_destroy++; g_egl_inited = false; frontend_driver_destroy_signal_handler_state(); }
 void egl_report_error(void) {}
 gfx_ctx_proc_t egl_get_proc_address(const char *symbol) { (void)symbol; return NULL; }
@@ -110,33 +124,114 @@ bool video_monitor_get_fps(video_frame_info_t video_info, char *buf, size_t size
 void runloop_msg_queue_push(const char *msg, unsigned prio, unsigned duration, bool flush) { (void)msg;(void)prio;(void)duration;(void)flush; }
 bool runloop_ctl(enum runloop_ctl_state state, void *data) { (void)state;(void)data; return true; }
 
-static void test_success_twice(void)
+static void test_initial_driver_reinit_and_final_shutdown(void)
 {
    void *fake = malloc(1024); memset(fake, 0xA5, 1024);
    int i;
-   for (i = 0; i < 2; ++i) {
-      reset_counts();
-      g_egl_destroy_calls = 0;
-      void *q = gfx_ctx_qnx_init(fake);
+   void *q;
+
+   /* A. Initial initialization. */
+   reset_counts();
+   q = gfx_ctx_qnx_init(fake);
+   assert(q != NULL);
+   assert(g_ctx_creates == 1 && g_win_creates == 1 && g_winbuf_creates == 1);
+   assert(g_winprop_sets >= 2 && g_win_buffers_created);
+   assert(g_ev_req == 1 && g_nav_req == 1 && g_nav_lock == 1);
+   assert(g_egl_init == 1 && g_egl_ctx == 1 && g_egl_surf == 1);
+   assert(screen_ctx == g_ctx_ret && screen_win == g_win_ret);
+
+   /* B. Normal driver destroy: EGL goes away, application Screen state stays. */
+   gfx_ctx_qnx_destroy(q);
+   assert(g_egl_destroy_calls == 1);
+   assert(g_win_destroys == 0 && g_ev_stop == 0 && g_nav_stop == 0 && g_ctx_destroys == 0);
+   assert(screen_ctx == g_ctx_ret && screen_win == g_win_ret);
+
+   /* C/D/E/F. Content-load reinit, Java double AV-info reinit, MRP ordinary
+    * reinit and repeated content loads must all preserve the same window. */
+   for (i = 0; i < 64; ++i) {
+      reset_counters();
+      q = gfx_ctx_qnx_init(fake);
       assert(q != NULL);
-      assert(g_ctx_creates == 1 && g_win_creates == 1 && g_winbuf_creates == 1);
-      assert(g_ev_req == 1 && g_nav_req == 1 && g_nav_lock == 1);
+      assert(g_ctx_creates == 0 && g_win_creates == 0);
+      assert(g_winbuf_creates == 0 && g_winprop_sets == 0);
+      assert(g_ev_req == 0 && g_nav_req == 0 && g_nav_lock == 0);
+      assert(g_egl_init == 1 && g_egl_ctx == 1 && g_egl_surf == 1);
       assert(screen_ctx == g_ctx_ret && screen_win == g_win_ret);
       gfx_ctx_qnx_destroy(q);
       assert(g_egl_destroy_calls == 1);
-      assert(g_win_destroys == 1 && g_ev_stop == 1 && g_nav_stop == 1 && g_ctx_destroys == 1);
-      assert(screen_ctx == NULL && screen_win == NULL);
-      free_handles();
+      assert(g_win_destroys == 0 && g_ev_stop == 0 && g_nav_stop == 0 && g_ctx_destroys == 0);
+      assert(g_winprop_sets == 0 && g_winbuf_creates == 0);
+      assert(screen_ctx == g_ctx_ret && screen_win == g_win_ret);
    }
+
+   /* H/I. Final application shutdown releases all Screen state once. */
+   reset_counters();
+   gfx_ctx_qnx_platform_shutdown();
+   assert(g_win_destroys == 1 && g_ev_stop == 1 && g_nav_stop == 1 && g_ctx_destroys == 1);
+   assert(screen_ctx == NULL && screen_win == NULL);
+   assert(!screen_ctx_owned && !screen_win_owned);
+   assert(!screen_events_requested && !navigator_events_requested);
+   /* Repeated final shutdown is a no-op. */
+   gfx_ctx_qnx_platform_shutdown();
+   gfx_ctx_qnx_destroy(NULL);
+   assert(g_win_destroys == 1 && g_ev_stop == 1 && g_nav_stop == 1 && g_ctx_destroys == 1);
+
    for (i = 0; i < 1024; ++i) assert(((unsigned char*)fake)[i] == 0xA5);
    free(fake);
+   screen_ctx = NULL; screen_win = NULL;
+   free_handles();
+}
+
+static void test_reinit_failures_preserve_screen(void)
+{
+   void *fake = malloc(1024); memset(fake, 0xA5, 1024);
+   int step;
+   void *q;
+
+   reset_counts();
+   q = gfx_ctx_qnx_init(fake);
+   assert(q != NULL);
+   gfx_ctx_qnx_destroy(q);
+
+   /* G. EGL Display/Context/Surface failures on a reinit must leave the
+    * existing application Screen window/events intact.  Window property and
+    * buffer creation are one-time first-init operations and are skipped on
+    * reinit (asserted above). */
+   for (step = 6; step <= 8; ++step) {
+      reset_counters();
+      g_fail_step = step;
+      q = gfx_ctx_qnx_init(fake);
+      assert(q == NULL);
+      assert(g_egl_destroy_calls == 1);
+      assert(g_win_destroys == 0 && g_ev_stop == 0 && g_nav_stop == 0 && g_ctx_destroys == 0);
+      assert(screen_ctx == g_ctx_ret && screen_win == g_win_ret);
+      assert(screen_ctx_owned && screen_win_owned);
+      assert(screen_events_requested && navigator_events_requested);
+   }
+
+   /* A failed reinit is recoverable: the next reinit reuses the same screen. */
+   reset_counters();
+   q = gfx_ctx_qnx_init(fake);
+   assert(q != NULL);
+   assert(g_ctx_creates == 0 && g_win_creates == 0);
+   assert(g_winbuf_creates == 0 && g_winprop_sets == 0);
+   assert(g_egl_init == 1 && g_egl_ctx == 1 && g_egl_surf == 1);
+   assert(screen_ctx == g_ctx_ret && screen_win == g_win_ret);
+   gfx_ctx_qnx_destroy(q);
+
+   reset_counters();
+   gfx_ctx_qnx_platform_shutdown();
+   assert(g_win_destroys == 1 && g_ev_stop == 1 && g_nav_stop == 1 && g_ctx_destroys == 1);
+   for (int i = 0; i < 1024; ++i) assert(((unsigned char*)fake)[i] == 0xA5);
+   free(fake);
+   screen_ctx = NULL; screen_win = NULL;
+   free_handles();
 }
 
 static void test_fail(int step, int exp_win, int exp_ev_stop, int exp_nav_stop, int exp_ctx, int exp_egl_destroy)
 {
    void *fake = malloc(1024); memset(fake, 0xA5, 1024);
    reset_counts();
-   g_egl_destroy_calls = 0;
    g_fail_step = step;
    void *q = gfx_ctx_qnx_init(fake);
    assert(q == NULL);
@@ -146,6 +241,12 @@ static void test_fail(int step, int exp_win, int exp_ev_stop, int exp_nav_stop, 
    assert(g_ctx_destroys == exp_ctx);
    assert(g_egl_destroy_calls == exp_egl_destroy);
    assert(screen_ctx == NULL && screen_win == NULL);
+   assert(!screen_ctx_owned && !screen_win_owned);
+   assert(!screen_events_requested && !navigator_events_requested);
+   /* Final cleanup after failed first init must not double-release. */
+   gfx_ctx_qnx_platform_shutdown();
+   assert(g_win_destroys == exp_win && g_ev_stop == exp_ev_stop);
+   assert(g_nav_stop == exp_nav_stop && g_ctx_destroys == exp_ctx);
    for (int i = 0; i < 1024; ++i) assert(((unsigned char*)fake)[i] == 0xA5);
    free(fake);
    free_handles();
@@ -153,7 +254,14 @@ static void test_fail(int step, int exp_win, int exp_ev_stop, int exp_nav_stop, 
 
 int main(void)
 {
-   test_success_twice();
+   /* Initialization before any screen state exists is safe. */
+   reset_counts();
+   gfx_ctx_qnx_platform_shutdown();
+   assert(g_win_destroys == 0 && g_ev_stop == 0 && g_nav_stop == 0 && g_ctx_destroys == 0);
+   free_handles();
+
+   test_initial_driver_reinit_and_final_shutdown();
+   test_reinit_failures_preserve_screen();
    test_fail(1, 0, 0, 0, 0, 1);
    test_fail(2, 0, 0, 0, 1, 1);
    test_fail(3, 0, 1, 0, 1, 1);
@@ -162,6 +270,8 @@ int main(void)
    test_fail(7, 0, 1, 1, 1, 1);
    test_fail(5, 0, 1, 1, 1, 1);
    test_fail(8, 1, 1, 1, 1, 1);
+   test_fail(9, 1, 1, 1, 1, 1);
+   test_fail(10, 1, 1, 1, 1, 1);
    puts("QNX_CTX_REGRESSION_PASS");
    return 0;
 }

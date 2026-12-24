@@ -1,3 +1,6 @@
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
 #include <boolean.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -17,6 +20,12 @@ static int mock_disp[2];
 static int mock_buttons;
 static int g_key_events[64];
 static int g_key_count;
+static int g_runloop_shutdown_calls;
+static int g_nav_window_state;
+struct mock_bps_event { int code; };
+static struct mock_bps_event g_nav_event;
+static struct mock_bps_event g_pause_event;
+static int g_pause_event_ready;
 
 #define main qnx_input_unused_main
 #include "input/drivers/qnx_input.c"
@@ -58,7 +67,13 @@ unsigned input_keymaps_translate_rk_to_keysym(enum retro_key key) { return (unsi
 const struct rarch_key_map rarch_key_map_qnx[] = {{0, RETROK_UNKNOWN}};
 const input_device_driver_t *input_joypad_init_driver(const char *ident, void *data) { (void)ident;(void)data; return NULL; }
 bool input_joypad_pressed(const input_device_driver_t *driver, unsigned port, const void *binds, unsigned id) { (void)driver;(void)port;(void)binds;(void)id; return false; }
-bool runloop_ctl(enum runloop_ctl_state state, void *data) { (void)state;(void)data; return true; }
+bool runloop_ctl(enum runloop_ctl_state state, void *data)
+{
+   (void)data;
+   if (state == RUNLOOP_CTL_SET_SHUTDOWN)
+      g_runloop_shutdown_calls++;
+   return true;
+}
 bool video_driver_get_viewport_info(struct video_viewport *viewport)
 {
    viewport->x = 0; viewport->y = 0; viewport->width = 100; viewport->height = 100;
@@ -74,12 +89,22 @@ bool video_driver_translate_coord_viewport(void *vp, int mx, int my, int16_t *rx
 }
 void RARCH_LOG(const char *fmt, ...) { (void)fmt; }
 
-int bps_get_event(bps_event_t **e, int timeout) { (void)timeout; *e=NULL; return -1; }
+int bps_get_event(bps_event_t **e, int timeout)
+{
+   (void)timeout;
+   if (g_pause_event_ready) {
+      g_pause_event_ready = 0;
+      *e = &g_pause_event;
+      return BPS_SUCCESS;
+   }
+   *e = NULL;
+   return -1;
+}
 int bps_event_get_domain(bps_event_t *e) { (void)e; return 0; }
-unsigned bps_event_get_code(bps_event_t *e) { (void)e; return 0; }
+unsigned bps_event_get_code(bps_event_t *e) { return (unsigned)e->code; }
 screen_event_t screen_event_get_event(bps_event_t *e) { (void)e; return NULL; }
 int navigator_get_domain(void) { return 2; }
-int navigator_event_get_window_state(bps_event_t *e) { (void)e; return 0; }
+int navigator_event_get_window_state(bps_event_t *e) { (void)e; return g_nav_window_state; }
 int navigator_event_get_syskey_key(bps_event_t *e) { (void)e; return 0; }
 bool string_is_empty(const char *s) { return !s || !*s; }
 bool input_autoconfigure_connect(const char *name, const char *display, const char *driver, unsigned port, unsigned vid, unsigned pid) { (void)name;(void)display;(void)driver;(void)port;(void)vid;(void)pid; return false; }
@@ -92,6 +117,11 @@ static void reset_state(void)
    memset(g_key_events, 0, sizeof(g_key_events));
    mock_disp[0] = mock_disp[1] = 0;
    mock_buttons = 0;
+   g_runloop_shutdown_calls = 0;
+   g_nav_window_state = 0;
+   g_nav_event.code = 0;
+   g_pause_event.code = 0;
+   g_pause_event_ready = 0;
    memset(&g_qnx, 0, sizeof(g_qnx));
    for (int i = 0; i < MAX_TOUCH; ++i) {
       g_qnx.pointer[i].contact_id = -1;
@@ -189,6 +219,28 @@ int main(void)
    reset_state();
    qnx_process_joystick_event(&g_qnx, NULL, 0);
    assert(g_key_count == 1 && g_key_events[0] == -RETROK_RETURN);
+
+   /* Real Navigator exit events must still shut the application down.  Driver
+    * reinitialization is covered in test_qnx_ctx.c and must never produce a
+    * window-close/NAVIGATOR_EXIT event. */
+   reset_state();
+   g_nav_event.code = NAVIGATOR_WINDOW_STATE;
+   g_nav_window_state = NAVIGATOR_WINDOW_FULLSCREEN;
+   qnx_handle_navigator_event(&g_qnx, &g_nav_event);
+   assert(g_runloop_shutdown_calls == 0);
+   g_nav_event.code = NAVIGATOR_EXIT;
+   qnx_handle_navigator_event(&g_qnx, &g_nav_event);
+   assert(g_runloop_shutdown_calls == 1);
+
+   /* Nested pause (THUMBNAIL/INVISIBLE) loop must also honor a real
+    * NAVIGATOR_EXIT queued as the next BPS event. */
+   reset_state();
+   g_nav_event.code = NAVIGATOR_WINDOW_STATE;
+   g_nav_window_state = NAVIGATOR_WINDOW_THUMBNAIL;
+   g_pause_event.code = NAVIGATOR_EXIT;
+   g_pause_event_ready = 1;
+   qnx_handle_navigator_event(&g_qnx, &g_nav_event);
+   assert(g_runloop_shutdown_calls == 1);
 
    puts("QNX_INPUT_REGRESSION_PASS");
    return 0;
