@@ -1,3 +1,6 @@
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
 #include <boolean.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -19,8 +22,19 @@
 #undef main
 
 struct defaults g_defaults;
+static char g_shutdown_order[16];
+static int g_shutdown_count;
 int bps_initialize(void) { return 0; }
-void bps_shutdown(void) {}
+void bps_shutdown(void)
+{
+   if (g_shutdown_count < (int)sizeof(g_shutdown_order))
+      g_shutdown_order[g_shutdown_count++] = 'B';
+}
+void gfx_ctx_qnx_platform_shutdown(void)
+{
+   if (g_shutdown_count < (int)sizeof(g_shutdown_order))
+      g_shutdown_order[g_shutdown_count++] = 'S';
+}
 void verbosity_enable(void) {}
 void RARCH_LOG(const char *fmt, ...) { (void)fmt; }
 void RARCH_ERR(const char *fmt, ...) { (void)fmt; }
@@ -122,6 +136,16 @@ int main(void)
    /* second call must skip because data/assets exists? if not source has no assets; just verify idempotent */
    frontend_qnx_get_environment_settings(NULL, NULL, NULL, NULL);
    snprintf(p, sizeof(p), "%s/data/hello.txt", base); assert_file(p, "hello asset\n", 0644);
+   /* Final app shutdown must release Screen/Navigator state before bps_shutdown. */
+   g_shutdown_count = 0;
+   frontend_qnx_shutdown(false);
+   assert(g_shutdown_count == 2);
+   assert(g_shutdown_order[0] == 'S' && g_shutdown_order[1] == 'B');
+   {
+      char cmd[PATH_MAX + 32];
+      snprintf(cmd, sizeof(cmd), "rm -rf -- '%s'", tmpl);
+      (void)system(cmd);
+   }
    puts("PLATFORM_QNX_REGRESSION_PASS");
    return 0;
 }
